@@ -9,13 +9,17 @@ import WhiteboardPage from './pages/WhiteboardPage';
 import SharedDocumentPage from './pages/SharedDocumentPage';
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
-  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const isAuthenticated = useAuthStore(
+    (s) => s.isAuthenticated && Boolean(s.token) && Boolean(localStorage.getItem('token'))
+  );
   if (!isAuthenticated) return <Navigate to="/login" replace />;
   return <>{children}</>;
 }
 
 function PublicRoute({ children }: { children: React.ReactNode }) {
-  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const isAuthenticated = useAuthStore(
+    (s) => s.isAuthenticated && Boolean(s.token) && Boolean(localStorage.getItem('token'))
+  );
   if (isAuthenticated) return <Navigate to="/dashboard" replace />;
   return <>{children}</>;
 }
