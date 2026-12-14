@@ -9,6 +9,9 @@ import { useAuthStore } from '../store/authStore';
 import { useDocumentStore } from '../store/documentStore';
 import type { Document } from '../store/documentStore';
 import { workspacesApi } from '../api';
+import SearchModal from './SearchModal';
+import WorkspaceModal from './WorkspaceModal';
+import ProfileModal from './ProfileModal';
 import toast from 'react-hot-toast';
 
 interface Workspace {
@@ -24,9 +27,23 @@ export default function Sidebar() {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [workspaceOpen, setWorkspaceOpen] = useState(true);
   const [creating, setCreating] = useState(false);
+  const [showSearch, setShowSearch] = useState(false);
+  const [showWorkspaceModal, setShowWorkspaceModal] = useState(false);
+  const [showProfileModal, setShowProfileModal] = useState(false);
 
   useEffect(() => {
     workspacesApi.list().then((res) => setWorkspaces(res.data.data)).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setShowSearch(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
   const handleNewDoc = async (type: 'doc' | 'board' = 'doc') => {
@@ -77,11 +94,16 @@ export default function Sidebar() {
       <div style={{ padding: '0.75rem 0.75rem 0.5rem' }}>
         <button
           className="btn btn-secondary"
-          style={{ width: '100%', justifyContent: 'flex-start', gap: '0.625rem', fontSize: '0.8125rem' }}
-          onClick={() => {}}
+          style={{ width: '100%', justifyContent: 'space-between', gap: '0.625rem', fontSize: '0.8125rem' }}
+          onClick={() => setShowSearch(true)}
         >
-          <Search size={14} style={{ color: 'var(--text-muted)' }} />
-          <span style={{ color: 'var(--text-muted)' }}>Search docs...</span>
+          <span style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-muted)' }}>
+            <Search size={14} />
+            Search docs...
+          </span>
+          <kbd style={{ fontSize: '0.6875rem', color: 'var(--text-muted)', background: 'var(--bg-primary)', padding: '0.1rem 0.35rem', borderRadius: 4 }}>
+            Ctrl+K
+          </kbd>
         </button>
       </div>
 
@@ -149,27 +171,37 @@ export default function Sidebar() {
 
       {/* Workspaces */}
       <div style={{ padding: '0 0.5rem 0.25rem' }}>
-        <button
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '0.375rem',
-            padding: '0.25rem 0.625rem',
-            background: 'none',
-            border: 'none',
-            cursor: 'pointer',
-            color: 'var(--text-muted)',
-            fontSize: '0.6875rem',
-            fontWeight: 600,
-            letterSpacing: '0.08em',
-            textTransform: 'uppercase',
-            width: '100%',
-          }}
-          onClick={() => setWorkspaceOpen((v) => !v)}
-        >
-          {workspaceOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-          Workspaces
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingRight: '0.25rem' }}>
+          <button
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.375rem',
+              padding: '0.25rem 0.625rem',
+              background: 'none',
+              border: 'none',
+              cursor: 'pointer',
+              color: 'var(--text-muted)',
+              fontSize: '0.6875rem',
+              fontWeight: 600,
+              letterSpacing: '0.08em',
+              textTransform: 'uppercase',
+              flex: 1,
+            }}
+            onClick={() => setWorkspaceOpen((v) => !v)}
+          >
+            {workspaceOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            Workspaces
+          </button>
+          <button
+            className="btn btn-ghost btn-icon btn-sm"
+            style={{ width: 22, height: 22, padding: 0 }}
+            onClick={() => setShowWorkspaceModal(true)}
+            title="New workspace"
+          >
+            <Plus size={12} />
+          </button>
+        </div>
         {workspaceOpen && (
           <div style={{ marginTop: '0.125rem' }}>
             {workspaces.length === 0 ? (
@@ -180,6 +212,7 @@ export default function Sidebar() {
               workspaces.map((ws) => (
                 <div
                   key={ws._id}
+                  onClick={() => navigate(`/dashboard?workspaceId=${ws._id}`)}
                   style={{
                     display: 'flex',
                     alignItems: 'center',
@@ -189,6 +222,14 @@ export default function Sidebar() {
                     fontSize: '0.8125rem',
                     color: 'var(--text-secondary)',
                     cursor: 'pointer',
+                  }}
+                  onMouseEnter={(e) => {
+                    e.currentTarget.style.background = 'var(--bg-hover)';
+                    e.currentTarget.style.color = 'var(--text-primary)';
+                  }}
+                  onMouseLeave={(e) => {
+                    e.currentTarget.style.background = 'transparent';
+                    e.currentTarget.style.color = 'var(--text-secondary)';
                   }}
                 >
                   <FolderOpen size={14} />
@@ -283,7 +324,7 @@ export default function Sidebar() {
             {user?.email}
           </div>
         </div>
-        <button className="btn btn-ghost btn-icon" onClick={() => {}} title="Settings">
+        <button className="btn btn-ghost btn-icon" onClick={() => setShowProfileModal(true)} title="Settings">
           <Settings size={15} />
         </button>
         <button
@@ -295,6 +336,15 @@ export default function Sidebar() {
           <LogOut size={15} />
         </button>
       </div>
+
+      {showSearch && <SearchModal onClose={() => setShowSearch(false)} />}
+      {showWorkspaceModal && (
+        <WorkspaceModal
+          onCreated={(ws) => setWorkspaces((prev) => [ws, ...prev])}
+          onClose={() => setShowWorkspaceModal(false)}
+        />
+      )}
+      {showProfileModal && <ProfileModal onClose={() => setShowProfileModal(false)} />}
     </aside>
   );
 }

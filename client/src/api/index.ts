@@ -26,6 +26,7 @@ export const documentsApi = {
     api.post('/documents', data),
   update: (id: string, data: Record<string, unknown>) => api.patch(`/documents/${id}`, data),
   delete: (id: string) => api.delete(`/documents/${id}`),
+  toggleStar: (id: string) => api.post(`/documents/${id}/star`),
   share: (id: string) => api.post(`/documents/${id}/share`),
   invite: (id: string, data: { email: string; role: 'viewer' | 'editor' }) =>
     api.post(`/documents/${id}/invite`, data),

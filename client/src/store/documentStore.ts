@@ -18,6 +18,7 @@ export interface Document {
   workspaceId?: string;
   icon?: string;
   isPublic: boolean;
+  starredBy?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -39,6 +40,7 @@ interface DocumentState {
   createDocument: (data: { title?: string; type?: 'doc' | 'board'; workspaceId?: string }) => Promise<Document>;
   updateDocument: (id: string, data: Record<string, unknown>) => Promise<void>;
   deleteDocument: (id: string) => Promise<void>;
+  toggleStar: (id: string, userId: string) => Promise<boolean>;
   setCurrentDocument: (doc: Document | null) => void;
   clearError: () => void;
 }
@@ -98,6 +100,19 @@ export const useDocumentStore = create<DocumentState>((set, _get) => ({
       documents: state.documents.filter((d) => d._id !== id),
       currentDocument: state.currentDocument?._id === id ? null : state.currentDocument,
     }));
+  },
+
+  toggleStar: async (id, _userId) => {
+    const res = await documentsApi.toggleStar(id);
+    const { starred, starredBy } = res.data;
+    set((state) => ({
+      documents: state.documents.map((d) => (d._id === id ? { ...d, starredBy } : d)),
+      currentDocument:
+        state.currentDocument?._id === id
+          ? { ...state.currentDocument, starredBy }
+          : state.currentDocument,
+    }));
+    return starred;
   },
 
   setCurrentDocument: (doc) => set({ currentDocument: doc }),

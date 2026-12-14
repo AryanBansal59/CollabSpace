@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   FileText, Layout, Plus, Trash2, ExternalLink, Users,
-  Clock, Grid, List, Search, Globe, Lock, RefreshCw
+  Clock, Grid, List, Search, Globe, Lock, RefreshCw, Star
 } from 'lucide-react';
 import { useAuthStore } from '../store/authStore';
 import { useDocumentStore } from '../store/documentStore';
@@ -14,8 +14,12 @@ import { healthApi } from '../api';
 
 export default function DashboardPage() {
   const { user } = useAuthStore();
-  const { documents, isLoading, fetchDocuments, createDocument, deleteDocument } = useDocumentStore();
+  const { documents, isLoading, fetchDocuments, createDocument, deleteDocument, toggleStar } = useDocumentStore();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const activeFilter = searchParams.get('filter') || '';
+  const activeWorkspaceId = searchParams.get('workspaceId') || '';
+
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [searchQuery, setSearchQuery] = useState('');
   const [filterType, setFilterType] = useState<'all' | 'doc' | 'board'>('all');
@@ -23,7 +27,13 @@ export default function DashboardPage() {
   const [creating, setCreating] = useState(false);
 
   useEffect(() => {
-    fetchDocuments();
+    const params: Record<string, string> = {};
+    if (activeFilter && activeFilter !== 'recent') params.filter = activeFilter;
+    if (activeWorkspaceId) params.workspaceId = activeWorkspaceId;
+    fetchDocuments(params);
+  }, [activeFilter, activeWorkspaceId]);
+
+  useEffect(() => {
     // Check server health
     healthApi.check()
       .then(() => setServerStatus('online'))
@@ -41,6 +51,18 @@ export default function DashboardPage() {
       toast.error('Failed to create document');
     } finally {
       setCreating(false);
+    }
+  };
+
+  const handleToggleStar = async (e: React.MouseEvent, doc: Document) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!user) return;
+    try {
+      const starred = await toggleStar(doc._id, user._id);
+      toast.success(starred ? 'Added to Starred' : 'Removed from Starred');
+    } catch {
+      toast.error('Failed to update star');
     }
   };
 
@@ -225,6 +247,7 @@ export default function DashboardPage() {
                 doc={doc}
                 viewMode={viewMode}
                 currentUserId={user?._id || ''}
+                onToggleStar={handleToggleStar}
                 onDelete={handleDelete}
                 onClick={() => navigate(doc.type === 'board' ? `/whiteboard/${doc._id}` : `/document/${doc._id}`)}
               />
@@ -307,15 +330,17 @@ function QuickCreateCard({
 }
 
 function DocumentCard({
-  doc, viewMode, currentUserId, onDelete, onClick
+  doc, viewMode, currentUserId, onToggleStar, onDelete, onClick
 }: {
   doc: Document;
   viewMode: 'grid' | 'list';
   currentUserId: string;
+  onToggleStar: (e: React.MouseEvent, doc: Document) => void;
   onDelete: (e: React.MouseEvent, doc: Document) => void;
   onClick: () => void;
 }) {
   const isOwner = doc.ownerId._id === currentUserId;
+  const isStarred = Boolean(doc.starredBy?.includes(currentUserId));
   const collaborators = doc.permissions.filter(p => p.userId._id !== doc.ownerId._id);
 
   if (viewMode === 'list') {
@@ -366,6 +391,13 @@ function DocumentCard({
           <span className="badge badge-purple" style={{ fontSize: '0.6875rem' }}>
             {doc.type}
           </span>
+          <button
+            className="btn btn-ghost btn-icon btn-sm"
+            onClick={(e) => onToggleStar(e, doc)}
+            title={isStarred ? 'Unstar' : 'Star'}
+          >
+            <Star size={14} fill={isStarred ? '#fbbf24' : 'none'} style={{ color: isStarred ? '#fbbf24' : 'var(--text-muted)' }} />
+          </button>
           <button
             className="btn btn-ghost btn-icon btn-sm"
             onClick={(e) => { e.stopPropagation(); onClick(); }}
@@ -442,7 +474,15 @@ function DocumentCard({
             )}
           </div>
 
-          <div style={{ display: 'flex', gap: '0.375rem' }}>
+          <div style={{ display: 'flex', gap: '0.375rem', alignItems: 'center' }}>
+            <button
+              className="btn btn-ghost btn-icon"
+              style={{ width: 26, height: 26, padding: '0.2rem' }}
+              onClick={(e) => onToggleStar(e, doc)}
+              title={isStarred ? 'Unstar' : 'Star'}
+            >
+              <Star size={13} fill={isStarred ? '#fbbf24' : 'none'} style={{ color: isStarred ? '#fbbf24' : 'var(--text-muted)' }} />
+            </button>
             <span className="badge badge-purple" style={{ fontSize: '0.6875rem' }}>
               {doc.type}
             </span>
