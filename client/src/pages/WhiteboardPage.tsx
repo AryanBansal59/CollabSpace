@@ -2,35 +2,47 @@ import { useEffect, useRef, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import {
   ArrowLeft, Share2, Wifi, WifiOff,
-  Pencil, Square, Circle, Minus, Trash2, Download, Eraser
+  Pencil, Square, Circle, Minus, Trash2, Download, Eraser, Clock,
+  History, MessageSquare
 } from 'lucide-react';
 import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
 import { IndexeddbPersistence } from 'y-indexeddb';
 import { useAuthStore } from '../store/authStore';
 import { useDocumentStore } from '../store/documentStore';
+import { documentsApi } from '../api';
 import PresenceBar from '../components/PresenceBar';
 import Sidebar from '../components/Sidebar';
 import ShareModal from '../components/ShareModal';
+import CommentsPanel from '../components/CommentsPanel';
+import VersionHistoryModal from '../components/VersionHistoryModal';
 import type { AwarenessUser } from './DocumentPage';
 import toast from 'react-hot-toast';
 
 type Tool = 'pen' | 'rectangle' | 'circle' | 'line' | 'eraser';
 
-interface DrawPath {
+export interface DrawPath {
   id: string;
-  tool: Tool;
+  tool: Tool | 'eraser' | 'text';
   color: string;
   strokeWidth: number;
   points: number[];
+  text?: string;
   userId: string;
   timestamp: number;
 }
 
+interface RemoteCursor {
+  clientId: string;
+  name: string;
+  color: string;
+  x: number;
+  y: number;
+}
+
 const COLORS = [
-  '#6366f1', '#8b5cf6', '#ec4899', '#f43f5e',
-  '#f97316', '#22c55e', '#14b8a6', '#3b82f6',
-  '#fbbf24', '#ffffff', '#94a3b8', '#000000',
+  '#6366f1', '#8b5cf6', '#ec4899', '#f43f5e', '#f97316',
+  '#22c55e', '#14b8a6', '#3b82f6', '#ffffff', '#000000',
 ];
 
 export default function WhiteboardPage() {
@@ -49,6 +61,7 @@ export default function WhiteboardPage() {
   const activeToolRef = useRef<Tool>('pen');
   const activeColorRef = useRef('#6366f1');
   const strokeWidthRef = useRef(3);
+  const lastCursorSentRef = useRef(0);
 
   // React state only for UI controls
   const [activeTool, setActiveToolState] = useState<Tool>('pen');
@@ -56,12 +69,25 @@ export default function WhiteboardPage() {
   const [strokeWidth, setStrokeWidthState] = useState(3);
   const [connStatus, setConnStatus] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
   const [awarenessUsers, setAwarenessUsers] = useState<AwarenessUser[]>([]);
+  const [remoteCursors, setRemoteCursors] = useState<RemoteCursor[]>([]);
   const [showShareModal, setShowShareModal] = useState(false);
+  const [showComments, setShowComments] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [isSavingSnapshot, setIsSavingSnapshot] = useState(false);
 
   const ydocRef = useRef<Y.Doc | null>(null);
   const providerRef = useRef<WebsocketProvider | null>(null);
   const pathsRef = useRef<Y.Array<DrawPath> | null>(null);
+  const undoManagerRef = useRef<Y.UndoManager | null>(null);
   const currentPathIdRef = useRef<string>('');
+
+  const canEdit = (() => {
+    if (!currentDocument || !user) return true;
+    if (currentDocument.ownerId?._id === user._id) return true;
+    const perm = currentDocument.permissions?.find((p) => p.userId?._id === user._id);
+    if (perm) return perm.role === 'editor' || perm.role === 'owner';
+    return false;
+  })();
 
   // Sync react state → refs (so mouse handlers always see latest without stale closures)
   const setActiveTool = (t: Tool) => { activeToolRef.current = t; setActiveToolState(t); };
@@ -110,6 +136,17 @@ export default function WhiteboardPage() {
       const states = Array.from(provider.awareness.getStates().values());
       const users: AwarenessUser[] = states.filter((s) => s.user).map((s) => s.user as AwarenessUser);
       setAwarenessUsers(users);
+
+      const cursors: RemoteCursor[] = states
+        .filter((s) => s.user && s.cursor && s.user.clientId !== user?._id)
+        .map((s) => ({
+          clientId: s.user.clientId,
+          name: s.user.name,
+          color: s.user.color,
+          x: s.cursor.x,
+          y: s.cursor.y,
+        }));
+      setRemoteCursors(cursors);
     };
     provider.awareness.on('change', updateAwareness);
 
@@ -117,12 +154,33 @@ export default function WhiteboardPage() {
     pathsRef.current = paths;
     paths.observe(() => redrawCanvas());
 
+    const um = new Y.UndoManager(paths);
+    undoManagerRef.current = um;
+
     return () => {
+      um.destroy();
       provider.awareness.off('change', updateAwareness);
       provider.destroy();
+      indexeddbProvider.destroy();
       ydoc.destroy();
     };
   }, [id, token, user]);
+
+  // Keyboard shortcuts for Undo / Redo
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) undoManagerRef.current?.redo();
+        else undoManagerRef.current?.undo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        undoManagerRef.current?.redo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   // Draw a single path onto a canvas context
   const drawPath = (ctx: CanvasRenderingContext2D, path: DrawPath) => {
@@ -137,6 +195,7 @@ export default function WhiteboardPage() {
       if (path.tool === 'eraser') {
         ctx.globalCompositeOperation = 'destination-out';
         ctx.strokeStyle = 'rgba(0,0,0,1)';
+        ctx.lineWidth = Math.max(path.strokeWidth * 2, 12);
       }
       ctx.moveTo(path.points[0], path.points[1]);
       for (let i = 2; i < path.points.length; i += 2) {
@@ -159,18 +218,29 @@ export default function WhiteboardPage() {
       ctx.moveTo(path.points[0], path.points[1]);
       ctx.lineTo(path.points[path.points.length - 2], path.points[path.points.length - 1]);
       ctx.stroke();
+    } else if (path.tool === 'text' && path.text) {
+      const fontSize = Math.max(14, path.strokeWidth * 4);
+      ctx.font = `600 ${fontSize}px Inter, sans-serif`;
+      ctx.fillStyle = path.color;
+      ctx.fillText(path.text, path.points[0], path.points[1]);
     }
   };
 
-  // Draw the dot-grid background
+  // Draw the square grid background
   const drawGrid = (ctx: CanvasRenderingContext2D, w: number, h: number) => {
-    ctx.fillStyle = 'rgba(255,255,255,0.08)';
-    for (let x = 0; x < w; x += 32) {
-      for (let y = 0; y < h; y += 32) {
-        ctx.beginPath();
-        ctx.arc(x, y, 0.75, 0, Math.PI * 2);
-        ctx.fill();
-      }
+    ctx.strokeStyle = 'rgba(255,255,255,0.04)';
+    ctx.lineWidth = 1;
+    for (let x = 0; x < w; x += 40) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, h);
+      ctx.stroke();
+    }
+    for (let y = 0; y < h; y += 40) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+      ctx.stroke();
     }
   };
 
@@ -181,7 +251,6 @@ export default function WhiteboardPage() {
     if (!ctx) return;
 
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    drawGrid(ctx, canvas.width, canvas.height);
 
     const allPaths = pathsRef.current.toArray();
     allPaths.forEach((path) => drawPath(ctx, path));
@@ -215,12 +284,12 @@ export default function WhiteboardPage() {
       }
       ctx.stroke();
     } else if (tool === 'eraser') {
-      // show a dashed preview circle where eraser is
       const ex = points[points.length - 2];
       const ey = points[points.length - 1];
       ctx.setLineDash([3, 3]);
-      ctx.strokeStyle = 'rgba(255,100,100,0.6)';
-      ctx.arc(ex, ey, Math.max(width * 2, 8), 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(255,100,100,0.7)';
+      ctx.lineWidth = 1.5;
+      ctx.arc(ex, ey, Math.max(width, 6), 0, Math.PI * 2);
       ctx.stroke();
       ctx.setLineDash([]);
     } else if (tool === 'rectangle') {
@@ -274,7 +343,7 @@ export default function WhiteboardPage() {
     updateSize();
     window.addEventListener('resize', updateSize);
     return () => window.removeEventListener('resize', updateSize);
-  }, []);
+  }, [showComments]);
 
   const getPos = (e: React.MouseEvent<HTMLCanvasElement>): [number, number] => {
     const rect = overlayRef.current!.getBoundingClientRect();
@@ -282,6 +351,7 @@ export default function WhiteboardPage() {
   };
 
   const onMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!canEdit) return;
     const [x, y] = getPos(e);
     isDrawingRef.current = true;
     startPosRef.current = [x, y];
@@ -290,15 +360,21 @@ export default function WhiteboardPage() {
   };
 
   const onMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!isDrawingRef.current) return;
     const [x, y] = getPos(e);
+
+    // Throttle awareness cursor broadcast (~30fps)
+    const now = Date.now();
+    if (providerRef.current && now - lastCursorSentRef.current > 33) {
+      lastCursorSentRef.current = now;
+      providerRef.current.awareness.setLocalStateField('cursor', { x, y });
+    }
+
+    if (!isDrawingRef.current) return;
     const tool = activeToolRef.current;
 
     if (tool === 'pen' || tool === 'eraser') {
-      // Append every point for freehand
       currentPointsRef.current.push(x, y);
     } else {
-      // For shapes, only keep start + current end (2 points)
       currentPointsRef.current = [startPosRef.current[0], startPosRef.current[1], x, y];
     }
 
@@ -328,24 +404,52 @@ export default function WhiteboardPage() {
   };
 
   const clearBoard = () => {
-    if (!pathsRef.current) return;
+    if (!pathsRef.current || !canEdit) return;
     if (!confirm('Clear the entire whiteboard? This affects all collaborators.')) return;
     pathsRef.current.delete(0, pathsRef.current.length);
     clearOverlay();
     toast.success('Whiteboard cleared');
   };
 
+  const handleSaveSnapshot = async () => {
+    if (!id || !ydocRef.current || !canEdit) return;
+    const label = prompt('Name this snapshot (optional):') ?? undefined;
+    try {
+      setIsSavingSnapshot(true);
+      const state = Y.encodeStateAsUpdate(ydocRef.current);
+      let bin = '';
+      for (let i = 0; i < state.length; i++) {
+        bin += String.fromCharCode(state[i]);
+      }
+      const base64State = btoa(bin);
+      await documentsApi.createSnapshot(id, { label, state: base64State });
+      toast.success('Snapshot saved!');
+    } catch {
+      toast.error('Failed to save snapshot');
+    } finally {
+      setIsSavingSnapshot(false);
+    }
+  };
+
   const downloadBoard = () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    const exportCanvas = document.createElement('canvas');
+    exportCanvas.width = canvas.width;
+    exportCanvas.height = canvas.height;
+    const ctx = exportCanvas.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = '#0a0b0f';
+      ctx.fillRect(0, 0, exportCanvas.width, exportCanvas.height);
+      drawGrid(ctx, exportCanvas.width, exportCanvas.height);
+      ctx.drawImage(canvas, 0, 0);
+    }
     const link = document.createElement('a');
     link.download = `${currentDocument?.title || 'whiteboard'}.png`;
-    link.href = canvas.toDataURL();
+    link.href = exportCanvas.toDataURL();
     link.click();
     toast.success('Board downloaded!');
   };
-
-  const cursorStyle = activeTool === 'eraser' ? 'cell' : 'crosshair';
 
   return (
     <div className="app-layout">
@@ -384,6 +488,28 @@ export default function WhiteboardPage() {
               }
             </div>
             <PresenceBar users={awarenessUsers} currentUserId={user?._id} />
+            <button
+              className={`btn btn-sm ${showComments ? 'btn-primary' : 'btn-ghost'}`}
+              onClick={() => setShowComments((v) => !v)}
+              title="Comments"
+            >
+              <MessageSquare size={14} /> Comments
+            </button>
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => setShowHistory(true)}
+              title="Version History"
+            >
+              <History size={14} /> History
+            </button>
+            <button
+              className="btn btn-secondary btn-sm"
+              onClick={handleSaveSnapshot}
+              disabled={isSavingSnapshot || !canEdit}
+              title="Save snapshot"
+            >
+              <Clock size={14} /> Snapshot
+            </button>
             <button className="btn btn-ghost btn-sm" onClick={downloadBoard}>
               <Download size={14} /> Export
             </button>
@@ -393,8 +519,9 @@ export default function WhiteboardPage() {
           </div>
         </div>
 
-        {/* Whiteboard area */}
-        <div style={{ flex: 1, display: 'flex', overflow: 'hidden', position: 'relative' }}>
+        {/* Whiteboard + optional Comments panel */}
+        <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
+          <div style={{ flex: 1, display: 'flex', overflow: 'hidden', position: 'relative' }}>
           {/* Base canvas — committed strokes */}
           <canvas
             ref={canvasRef}
@@ -402,7 +529,10 @@ export default function WhiteboardPage() {
               position: 'absolute',
               top: 0, left: 0,
               width: '100%', height: '100%',
-              background: 'var(--bg-primary)',
+              backgroundColor: 'var(--bg-primary)',
+              backgroundImage:
+                'linear-gradient(to right, rgba(255,255,255,0.04) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,0.04) 1px, transparent 1px)',
+              backgroundSize: '40px 40px',
               display: 'block',
             }}
           />
@@ -413,106 +543,157 @@ export default function WhiteboardPage() {
               position: 'absolute',
               top: 0, left: 0,
               width: '100%', height: '100%',
-              cursor: cursorStyle,
+              cursor: !canEdit ? 'default' : activeTool === 'eraser' ? 'cell' : 'crosshair',
               display: 'block',
             }}
             onMouseDown={onMouseDown}
             onMouseMove={onMouseMove}
             onMouseUp={onMouseUp}
-            onMouseLeave={() => { if (isDrawingRef.current) onMouseUp(); }}
+            onMouseLeave={() => {
+              if (isDrawingRef.current) onMouseUp();
+              providerRef.current?.awareness.setLocalStateField('cursor', null);
+            }}
           />
 
-          {/* Floating toolbar */}
-          <div style={{
-            position: 'absolute',
-            left: '50%',
-            bottom: 32,
-            transform: 'translateX(-50%)',
-            background: 'var(--bg-secondary)',
-            border: '1px solid var(--border-default)',
-            borderRadius: 14,
-            padding: '0.625rem 1rem',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '0.75rem',
-            boxShadow: 'var(--shadow-lg)',
-            backdropFilter: 'blur(12px)',
-            zIndex: 10,
-          }}>
-            {/* Tools */}
-            <div style={{ display: 'flex', gap: '0.25rem' }}>
-              {([
-                { tool: 'pen' as Tool, icon: Pencil, title: 'Pen' },
-                { tool: 'line' as Tool, icon: Minus, title: 'Line' },
-                { tool: 'rectangle' as Tool, icon: Square, title: 'Rectangle' },
-                { tool: 'circle' as Tool, icon: Circle, title: 'Circle' },
-                { tool: 'eraser' as Tool, icon: Eraser, title: 'Eraser' },
-              ] as const).map(({ tool, icon: Icon, title }) => (
-                <button
-                  key={tool}
-                  className={`toolbar-btn ${activeTool === tool ? 'is-active' : ''}`}
-                  onClick={() => setActiveTool(tool)}
-                  title={title}
-                >
-                  <Icon size={16} />
-                </button>
-              ))}
-            </div>
-
-            <div className="toolbar-divider" />
-
-            {/* Colors */}
-            <div style={{ display: 'flex', gap: '0.3rem', flexWrap: 'wrap', maxWidth: 180 }}>
-              {COLORS.map((color) => (
-                <button
-                  key={color}
-                  style={{
-                    width: 18,
-                    height: 18,
-                    borderRadius: '50%',
-                    background: color,
-                    border: activeColor === color ? '2px solid white' : '1px solid rgba(255,255,255,0.2)',
-                    cursor: 'pointer',
-                    padding: 0,
-                    boxShadow: activeColor === color ? `0 0 6px ${color}` : 'none',
-                    transition: 'all 0.15s',
-                    flexShrink: 0,
-                  }}
-                  onClick={() => setActiveColor(color)}
-                  title={color}
-                />
-              ))}
-            </div>
-
-            <div className="toolbar-divider" />
-
-            {/* Stroke width */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <input
-                type="range"
-                min={1}
-                max={24}
-                value={strokeWidth}
-                onChange={(e) => setStrokeWidth(Number(e.target.value))}
-                style={{ width: 72, accentColor: 'var(--accent-primary)' }}
-                title={`Stroke: ${strokeWidth}px`}
+          {/* Remote collaborator live cursors */}
+          {remoteCursors.map((c) => (
+            <div
+              key={c.clientId}
+              style={{
+                position: 'absolute',
+                left: c.x,
+                top: c.y,
+                pointerEvents: 'none',
+                zIndex: 8,
+                transform: 'translate(-2px, -2px)',
+              }}
+            >
+              <div
+                style={{
+                  width: 10,
+                  height: 10,
+                  borderRadius: '50%',
+                  background: c.color,
+                  border: '2px solid white',
+                  boxShadow: '0 1px 4px rgba(0,0,0,0.4)',
+                }}
               />
-              <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', minWidth: 28 }}>
-                {strokeWidth}px
+              <span
+                style={{
+                  display: 'inline-block',
+                  marginTop: 2,
+                  marginLeft: 6,
+                  padding: '1px 6px',
+                  borderRadius: 4,
+                  background: c.color,
+                  color: 'white',
+                  fontSize: '0.6875rem',
+                  fontWeight: 600,
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {c.name}
               </span>
             </div>
+          ))}
 
-            <div className="toolbar-divider" />
+          {/* Floating toolbar */}
+          {canEdit && (
+            <div style={{
+              position: 'absolute',
+              left: '50%',
+              bottom: 32,
+              transform: 'translateX(-50%)',
+              background: 'var(--bg-secondary)',
+              border: '1px solid var(--border-default)',
+              borderRadius: 14,
+              padding: '0.625rem 1rem',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.75rem',
+              boxShadow: 'var(--shadow-lg)',
+              backdropFilter: 'blur(12px)',
+              zIndex: 10,
+            }}>
+              {/* Tools */}
+              <div style={{ display: 'flex', gap: '0.25rem' }}>
+                {([
+                  { tool: 'pen' as Tool, icon: Pencil, title: 'Pen' },
+                  { tool: 'line' as Tool, icon: Minus, title: 'Line' },
+                  { tool: 'rectangle' as Tool, icon: Square, title: 'Rectangle' },
+                  { tool: 'circle' as Tool, icon: Circle, title: 'Circle' },
+                  { tool: 'eraser' as Tool, icon: Eraser, title: 'Eraser' },
+                ] as const).map(({ tool, icon: Icon, title }) => (
+                  <button
+                    key={tool}
+                    className={`toolbar-btn ${activeTool === tool ? 'is-active' : ''}`}
+                    onClick={() => setActiveTool(tool)}
+                    title={title}
+                  >
+                    <Icon size={16} />
+                  </button>
+                ))}
+              </div>
 
-            <button
-              className="toolbar-btn"
-              onClick={clearBoard}
-              title="Clear board"
-              style={{ color: '#f87171' }}
-            >
-              <Trash2 size={16} />
-            </button>
+              <div className="toolbar-divider" />
+
+              {/* Colors */}
+              <div style={{ display: 'flex', gap: '0.375rem', flexWrap: 'wrap', maxWidth: 200 }}>
+                {COLORS.map((color) => (
+                  <button
+                    key={color}
+                    style={{
+                      width: 20,
+                      height: 20,
+                      borderRadius: '50%',
+                      background: color,
+                      border: activeColor === color ? '2px solid white' : '2px solid transparent',
+                      cursor: 'pointer',
+                      padding: 0,
+                      boxShadow: activeColor === color ? '0 0 8px rgba(255,255,255,0.4)' : 'none',
+                      transition: 'all 0.15s',
+                    }}
+                    onClick={() => setActiveColor(color)}
+                    title={color}
+                  />
+                ))}
+              </div>
+
+              <div className="toolbar-divider" />
+
+              {/* Stroke width */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <input
+                  type="range"
+                  min={1}
+                  max={20}
+                  value={strokeWidth}
+                  onChange={(e) => setStrokeWidth(Number(e.target.value))}
+                  style={{ width: 80, accentColor: 'var(--accent-primary)' }}
+                  title={`Stroke: ${strokeWidth}px`}
+                />
+                <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', minWidth: 28 }}>
+                  {strokeWidth}px
+                </span>
+              </div>
+
+              <div className="toolbar-divider" />
+
+              <button
+                className="toolbar-btn"
+                onClick={clearBoard}
+                title="Clear board"
+                style={{ color: '#f87171' }}
+              >
+                <Trash2 size={16} />
+              </button>
+            </div>
+          )}
           </div>
+
+          {showComments && id && (
+            <CommentsPanel documentId={id} onClose={() => setShowComments(false)} />
+          )}
         </div>
       </div>
 
@@ -523,6 +704,15 @@ export default function WhiteboardPage() {
           documentTitle={currentDocument?.title || 'Whiteboard'}
           currentDocument={currentDocument}
           onClose={() => setShowShareModal(false)}
+        />
+      )}
+
+      {/* Version History Modal */}
+      {showHistory && id && ydocRef.current && (
+        <VersionHistoryModal
+          documentId={id}
+          ydoc={ydocRef.current}
+          onClose={() => setShowHistory(false)}
         />
       )}
     </div>

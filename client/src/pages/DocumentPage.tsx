@@ -13,7 +13,8 @@ import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
 import { IndexeddbPersistence } from 'y-indexeddb';
 import {
-  ArrowLeft, Share2, Wifi, WifiOff, Clock
+  ArrowLeft, Share2, Wifi, WifiOff, Clock,
+  MessageSquare, History, Star, Download
 } from 'lucide-react';
 import { useAuthStore } from '../store/authStore';
 import { useDocumentStore } from '../store/documentStore';
@@ -22,6 +23,8 @@ import EditorToolbar from '../components/EditorToolbar';
 import PresenceBar from '../components/PresenceBar';
 import Sidebar from '../components/Sidebar';
 import ShareModal from '../components/ShareModal';
+import CommentsPanel from '../components/CommentsPanel';
+import VersionHistoryModal from '../components/VersionHistoryModal';
 import toast from 'react-hot-toast';
 
 export interface AwarenessUser {
@@ -34,7 +37,7 @@ export default function DocumentPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const { user, token } = useAuthStore();
-  const { fetchDocument, currentDocument, updateDocument } = useDocumentStore();
+  const { fetchDocument, currentDocument, updateDocument, toggleStar } = useDocumentStore();
 
   const [connStatus, setConnStatus] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
   const [awarenessUsers, setAwarenessUsers] = useState<AwarenessUser[]>([]);
@@ -42,11 +45,13 @@ export default function DocumentPage() {
   const [title, setTitle] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
+  const [showComments, setShowComments] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
 
   // ─── KEY FIX: Create Y.Doc synchronously so the editor never gets null ───────
-  // useMemo ensures one doc per component instance (not per render).
+  // useMemo ensures one doc per document id (not per render).
   // We keep it in a ref so cleanup can destroy it.
-  const ydoc = useMemo(() => new Y.Doc(), []);
+  const ydoc = useMemo(() => new Y.Doc(), [id]);
   const providerRef = useRef<WebsocketProvider | null>(null);
   const [provider, setProvider] = useState<WebsocketProvider | null>(null);
 
@@ -139,8 +144,47 @@ export default function DocumentPage() {
     ],
     editable: true,
     // Do NOT put ydoc in the dep array — it never changes.
-    // Only re-create editor if provider changes (to attach/remove cursor extension).
-  }, [provider]);
+    // Only re-create editor if provider or ydoc changes.
+  }, [provider, ydoc]);
+
+  const canEdit = (() => {
+    if (!currentDocument || !user) return true;
+    if (currentDocument.ownerId?._id === user._id) return true;
+    const perm = currentDocument.permissions?.find((p) => p.userId?._id === user._id);
+    if (perm) return perm.role === 'editor' || perm.role === 'owner';
+    return false;
+  })();
+
+  useEffect(() => {
+    if (editor && currentDocument) {
+      editor.setEditable(canEdit);
+    }
+  }, [editor, canEdit, currentDocument]);
+
+  const isStarred = Boolean(user && currentDocument?.starredBy?.includes(user._id));
+
+  const handleToggleStar = async () => {
+    if (!id || !user) return;
+    try {
+      const starred = await toggleStar(id, user._id);
+      toast.success(starred ? 'Added to Starred' : 'Removed from Starred');
+    } catch {
+      toast.error('Failed to update star');
+    }
+  };
+
+  const handleExportText = () => {
+    if (!editor) return;
+    const content = editor.getText();
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${title || 'document'}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+    toast.success('Document exported!');
+  };
 
   const saveTitle = useCallback(async () => {
     if (!id || !title.trim() || title === currentDocument?.title) return;
@@ -253,16 +297,50 @@ export default function DocumentPage() {
           <PresenceBar users={awarenessUsers} currentUserId={user?._id} />
 
           {/* Actions */}
-          <div style={{ display: 'flex', gap: '0.5rem' }}>
+          <div style={{ display: 'flex', gap: '0.375rem', alignItems: 'center' }}>
+            {!canEdit && (
+              <span className="badge badge-purple" style={{ fontSize: '0.6875rem' }}>View Only</span>
+            )}
+            <button
+              className="btn btn-ghost btn-icon btn-sm"
+              onClick={handleToggleStar}
+              title={isStarred ? 'Unstar' : 'Star'}
+            >
+              <Star size={15} fill={isStarred ? '#fbbf24' : 'none'} style={{ color: isStarred ? '#fbbf24' : 'var(--text-muted)' }} />
+            </button>
+            <button
+              className={`btn btn-sm ${showComments ? 'btn-primary' : 'btn-ghost'}`}
+              onClick={() => setShowComments((v) => !v)}
+              title="Comments"
+            >
+              <MessageSquare size={14} />
+              Comments
+            </button>
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => setShowHistory(true)}
+              title="Version History"
+            >
+              <History size={14} />
+              History
+            </button>
             <button
               id="snapshot-btn"
               className="btn btn-secondary btn-sm"
               onClick={handleSaveSnapshot}
-              disabled={isSaving}
+              disabled={isSaving || !canEdit}
               title="Save snapshot"
             >
               <Clock size={14} />
               Snapshot
+            </button>
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={handleExportText}
+              title="Export as .txt"
+            >
+              <Download size={14} />
+              Export
             </button>
             <button
               id="share-btn"
@@ -276,13 +354,18 @@ export default function DocumentPage() {
         </div>
 
         {/* Editor toolbar */}
-        <EditorToolbar editor={editor} />
+        {canEdit && <EditorToolbar editor={editor} />}
 
-        {/* Editor content — always rendered, never blocked */}
-        <div className="main-content" style={{ overflow: 'auto' }}>
-          <div className="tiptap-editor">
-            <EditorContent editor={editor} />
+        {/* Editor content + optional Comments panel */}
+        <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
+          <div className="main-content" style={{ overflow: 'auto', flex: 1 }}>
+            <div className="tiptap-editor">
+              <EditorContent editor={editor} />
+            </div>
           </div>
+          {showComments && id && (
+            <CommentsPanel documentId={id} onClose={() => setShowComments(false)} />
+          )}
         </div>
       </div>
 
@@ -293,6 +376,15 @@ export default function DocumentPage() {
           documentTitle={title || 'Untitled Document'}
           currentDocument={currentDocument}
           onClose={() => setShowShareModal(false)}
+        />
+      )}
+
+      {/* Version History Modal */}
+      {showHistory && id && (
+        <VersionHistoryModal
+          documentId={id}
+          ydoc={ydoc}
+          onClose={() => setShowHistory(false)}
         />
       )}
     </div>
