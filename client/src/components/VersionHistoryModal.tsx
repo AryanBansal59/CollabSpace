@@ -23,6 +23,26 @@ interface VersionHistoryModalProps {
   onClose: () => void;
 }
 
+function cloneXmlNode(node: Y.XmlElement | Y.XmlText | Y.XmlHook): Y.XmlElement | Y.XmlText {
+  if (node instanceof Y.XmlText) {
+    const text = new Y.XmlText();
+    text.applyDelta(node.toDelta());
+    return text;
+  }
+  const el = new Y.XmlElement(node instanceof Y.XmlElement ? node.nodeName : 'paragraph');
+  if (node instanceof Y.XmlElement) {
+    const attrs = node.getAttributes();
+    Object.entries(attrs).forEach(([k, v]) => {
+      if (v !== undefined) el.setAttribute(k, v);
+    });
+    const children = node.toArray().map((child) => cloneXmlNode(child));
+    if (children.length > 0) {
+      el.insert(0, children);
+    }
+  }
+  return el;
+}
+
 export default function VersionHistoryModal({ documentId, ydoc, onClose }: VersionHistoryModalProps) {
   const [snapshots, setSnapshots] = useState<SnapshotItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -46,10 +66,35 @@ export default function VersionHistoryModal({ documentId, ydoc, onClose }: Versi
       const base64State: string = res.data.state;
       const binary = Uint8Array.from(atob(base64State), (c) => c.charCodeAt(0));
 
-      // Apply snapshot state cleanly into the live Y.Doc
-      Y.transact(ydoc, () => {
-        Y.applyUpdate(ydoc, binary);
+      // Decode snapshot into a temporary Y.Doc, then replace live content inside a transaction
+      // (Applying old updates directly onto a newer CRDT Y.Doc is a no-op because its clocks are already seen)
+      const tempDoc = new Y.Doc();
+      Y.applyUpdate(tempDoc, binary);
+
+      ydoc.transact(() => {
+        // 1. Whiteboard paths
+        const snapPaths = tempDoc.getArray<unknown>('paths');
+        const livePaths = ydoc.getArray<unknown>('paths');
+        if (snapPaths.length > 0 || livePaths.length > 0) {
+          livePaths.delete(0, livePaths.length);
+          if (snapPaths.length > 0) {
+            livePaths.insert(0, snapPaths.toArray());
+          }
+        }
+
+        // 2. Document XmlFragment (TipTap Collaboration uses 'default')
+        const snapFrag = tempDoc.getXmlFragment('default');
+        const liveFrag = ydoc.getXmlFragment('default');
+        if (snapFrag.length > 0 || liveFrag.length > 0) {
+          liveFrag.delete(0, liveFrag.length);
+          const cloned = snapFrag.toArray().map((child) => cloneXmlNode(child));
+          if (cloned.length > 0) {
+            liveFrag.insert(0, cloned);
+          }
+        }
       });
+
+      tempDoc.destroy();
 
       toast.success(`Restored version v${snapshot.version}`);
       onClose();

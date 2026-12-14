@@ -398,9 +398,6 @@ router.post('/:id/restore', async (req: AuthRequest, res: Response): Promise<voi
       return;
     }
 
-    // Clear current updates and replace with snapshot state
-    await DocUpdate.deleteMany({ documentId: req.params.id });
-
     res.json({ success: true, message: 'Document restored from snapshot', state: snapshot.state.toString('base64') });
   } catch (error: unknown) {
     const err = error as Error;
