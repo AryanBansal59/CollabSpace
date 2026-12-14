@@ -41,7 +41,7 @@ router.use(protect);
 router.get('/', async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!._id;
-    const { type, workspaceId, search, page = 1, limit = 20 } = req.query;
+    const { type, workspaceId, search, filter, page = 1, limit = 20 } = req.query;
 
     const query: Record<string, unknown> = {
       $or: [
@@ -50,6 +50,14 @@ router.get('/', async (req: AuthRequest, res: Response): Promise<void> => {
         { isPublic: true },
       ],
     };
+
+    if (filter === 'starred') {
+      query.starredBy = userId;
+    } else if (filter === 'shared') {
+      delete query.$or;
+      query.ownerId = { $ne: userId };
+      query['permissions.userId'] = userId;
+    }
 
     if (type) query.type = type;
     if (workspaceId) query.workspaceId = new mongoose.Types.ObjectId(workspaceId as string);
@@ -253,6 +261,33 @@ router.patch('/:id/permissions', async (req: AuthRequest, res: Response): Promis
     await doc.save();
 
     res.json({ success: true, data: doc });
+  } catch (error: unknown) {
+    const err = error as Error;
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// POST /api/documents/:id/star — toggle star for current user
+router.post('/:id/star', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const doc = await CollabDocument.findById(req.params.id);
+    if (!doc) {
+      res.status(404).json({ success: false, message: 'Document not found' });
+      return;
+    }
+
+    const userId = req.user!._id;
+    const userIdStr = userId.toString();
+    const isStarred = doc.starredBy.some((id) => id.toString() === userIdStr);
+
+    if (isStarred) {
+      doc.starredBy = doc.starredBy.filter((id) => id.toString() !== userIdStr);
+    } else {
+      doc.starredBy.push(userId);
+    }
+    await doc.save();
+
+    res.json({ success: true, starred: !isStarred, starredBy: doc.starredBy });
   } catch (error: unknown) {
     const err = error as Error;
     res.status(500).json({ success: false, message: err.message });

@@ -8,6 +8,8 @@ import * as decoding from 'lib0/decoding';
 import * as map from 'lib0/map';
 import { verifyWsToken } from '../middleware/auth';
 import DocUpdate from '../models/DocUpdate';
+import CollabDocument from '../models/Document';
+import mongoose from 'mongoose';
 
 // Message types (y-websocket protocol)
 const MESSAGE_SYNC = 0;
@@ -30,7 +32,7 @@ function getOrCreateDoc(docName: string): Y.Doc {
 
     // Persist updates to MongoDB on every change
     doc.on('update', (update: Uint8Array, _origin: unknown) => {
-      persistUpdate(docName, update).catch(console.error);
+      persistUpdate(docName, update, doc).catch(console.error);
       // Broadcast to all clients in the room
       broadcastUpdate(docName, update);
     });
@@ -80,11 +82,18 @@ async function loadDocFromDB(docName: string, doc: Y.Doc): Promise<void> {
   }
 }
 
-async function persistUpdate(docName: string, update: Uint8Array): Promise<void> {
+async function persistUpdate(docName: string, update: Uint8Array, doc: Y.Doc): Promise<void> {
   try {
     const lastUpdate = await DocUpdate.findOne({ documentId: docName }).sort({ seq: -1 });
     const seq = lastUpdate ? lastUpdate.seq + 1 : 1;
     await DocUpdate.create({ documentId: docName, update: Buffer.from(update), seq });
+
+    // Compact every 50 updates into a single merged state to keep DB fast
+    if (seq % 50 === 0) {
+      const mergedState = Y.encodeStateAsUpdate(doc);
+      await DocUpdate.deleteMany({ documentId: docName, seq: { $lte: seq } });
+      await DocUpdate.create({ documentId: docName, update: Buffer.from(mergedState), seq: seq + 1 });
+    }
   } catch (err) {
     console.error(`Failed to persist update for doc ${docName}:`, err);
   }
@@ -104,13 +113,29 @@ function broadcastUpdate(docName: string, update: Uint8Array): void {
   });
 }
 
-function handleMessage(ws: WebSocket, doc: Y.Doc, aw: awarenessProtocol.Awareness, data: Uint8Array) {
+function handleMessage(
+  ws: WebSocket,
+  doc: Y.Doc,
+  aw: awarenessProtocol.Awareness,
+  data: Uint8Array,
+  canEdit: boolean
+) {
   const decoder = decoding.createDecoder(data);
   const encoder = encoding.createEncoder();
   const msgType = decoding.readVarUint(decoder);
 
   switch (msgType) {
     case MESSAGE_SYNC: {
+      // Peek at sync sub-message type without consuming it
+      const syncDecoder = decoding.createDecoder(data);
+      decoding.readVarUint(syncDecoder); // skip MESSAGE_SYNC
+      const subType = decoding.readVarUint(syncDecoder);
+
+      // Block state-mutating sync messages (syncStep2=1, update=2) from read-only clients
+      if (!canEdit && subType !== syncProtocol.messageYjsSyncStep1) {
+        return;
+      }
+
       encoding.writeVarUint(encoder, MESSAGE_SYNC);
       const syncMsgType = syncProtocol.readSyncMessage(decoder, encoder, doc, null);
       if (syncMsgType === syncProtocol.messageYjsSyncStep1) {
@@ -135,22 +160,66 @@ export function setupYjsWebSocketServer(port: number) {
 
   console.log(`🔌 Yjs WebSocket sync server running on ws://localhost:${port}`);
 
-  wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
-    // Extract document name from URL: /collab/<docId>?token=<jwt>
+  wss.on('connection', async (ws: WebSocket, req: IncomingMessage) => {
+    // Extract document name from URL: /collab/<docId>?token=<jwt> or ?shareToken=<token>
     const url = new URL(req.url || '/', `ws://localhost:${port}`);
     const pathParts = url.pathname.split('/').filter(Boolean);
     const docName = pathParts[pathParts.length - 1];
+    const rawDocId = docName.startsWith('board-') ? docName.slice(6) : docName;
 
-    // JWT authentication
     const token = url.searchParams.get('token');
-    const authResult = token ? verifyWsToken(token) : null;
-    if (!authResult) {
-      ws.close(4001, 'Unauthorized — valid JWT required');
-      console.warn(`⛔ Rejected WS connection to doc ${docName} — invalid token`);
+    const shareToken = url.searchParams.get('shareToken');
+
+    let userLabel = 'guest';
+    let canEdit = false;
+
+    if (token) {
+      const authResult = verifyWsToken(token);
+      if (!authResult) {
+        ws.close(4001, 'Unauthorized — valid JWT required');
+        console.warn(`⛔ Rejected WS connection to doc ${docName} — invalid token`);
+        return;
+      }
+      userLabel = authResult.userId;
+
+      if (mongoose.Types.ObjectId.isValid(rawDocId)) {
+        const dbDoc = await CollabDocument.findById(rawDocId).catch(() => null);
+        if (dbDoc) {
+          const isOwner = dbDoc.ownerId.toString() === authResult.userId;
+          const perm = dbDoc.permissions.find((p) => p.userId.toString() === authResult.userId);
+          const hasAccess = isOwner || Boolean(perm) || dbDoc.isPublic;
+          if (!hasAccess) {
+            ws.close(4003, 'Forbidden — no access to document');
+            return;
+          }
+          canEdit = isOwner || perm?.role === 'editor';
+        } else {
+          canEdit = true;
+        }
+      } else {
+        canEdit = true;
+      }
+    } else if (shareToken && mongoose.Types.ObjectId.isValid(rawDocId)) {
+      const dbDoc = await CollabDocument.findOne({
+        _id: rawDocId,
+        shareToken,
+        isPublic: true,
+      }).catch(() => null);
+
+      if (!dbDoc) {
+        ws.close(4001, 'Unauthorized — invalid share link');
+        console.warn(`⛔ Rejected WS guest connection to doc ${docName}`);
+        return;
+      }
+      userLabel = `guest(${shareToken.slice(0, 6)})`;
+      canEdit = false; // Share-link guests are always read-only
+    } else {
+      ws.close(4001, 'Unauthorized — valid JWT or shareToken required');
+      console.warn(`⛔ Rejected WS connection to doc ${docName} — missing credentials`);
       return;
     }
 
-    console.log(`👤 User ${authResult.userId} joined doc: ${docName}`);
+    console.log(`👤 User ${userLabel} joined doc: ${docName} (canEdit=${canEdit})`);
 
     // Add to room
     if (!rooms.has(docName)) rooms.set(docName, new Set());
@@ -178,7 +247,7 @@ export function setupYjsWebSocketServer(port: number) {
     }
 
     ws.on('message', (data: Buffer) => {
-      handleMessage(ws, doc, aw, new Uint8Array(data));
+      handleMessage(ws, doc, aw, new Uint8Array(data), canEdit);
     });
 
     ws.on('close', () => {
@@ -187,14 +256,13 @@ export function setupYjsWebSocketServer(port: number) {
         room.delete(ws);
         if (room.size === 0) {
           rooms.delete(docName);
-          // Keep doc in memory for a while, then optionally evict
           console.log(`🚪 Room ${docName} is now empty`);
         }
       }
 
       // Remove client from awareness
       awarenessProtocol.removeAwarenessStates(aw, [doc.clientID], 'ws close');
-      console.log(`👤 User ${authResult.userId} left doc: ${docName}`);
+      console.log(`👤 User ${userLabel} left doc: ${docName}`);
     });
 
     ws.on('error', (err) => {

@@ -19,6 +19,7 @@ export interface ICollabDocument extends Document {
   coverImage?: string;
   isPublic: boolean;
   shareToken?: string;
+  starredBy: mongoose.Types.ObjectId[];
   createdAt: Date;
   updatedAt: Date;
 }
@@ -57,6 +58,7 @@ const documentSchema = new Schema<ICollabDocument>(
     coverImage: { type: String, default: null },
     isPublic: { type: Boolean, default: false },
     shareToken: { type: String },
+    starredBy: [{ type: Schema.Types.ObjectId, ref: 'User' }],
   },
   { timestamps: true }
 );

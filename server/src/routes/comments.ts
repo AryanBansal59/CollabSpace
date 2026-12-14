@@ -51,19 +51,18 @@ router.post('/', async (req: AuthRequest, res: Response): Promise<void> => {
   }
 });
 
-// PATCH /api/comments/:id/resolve — resolve/unresolve a comment thread
+// PATCH /api/comments/:id/resolve — toggle resolve/unresolve a comment thread
 router.patch('/:id/resolve', async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const comment = await Comment.findByIdAndUpdate(
-      req.params.id,
-      { resolved: true },
-      { new: true }
-    );
-    if (!comment) {
+    const existing = await Comment.findById(req.params.id);
+    if (!existing) {
       res.status(404).json({ success: false, message: 'Comment not found' });
       return;
     }
-    res.json({ success: true, data: comment });
+    existing.resolved = !existing.resolved;
+    await existing.save();
+    await existing.populate('userId', 'name email color avatar');
+    res.json({ success: true, data: existing });
   } catch (error: unknown) {
     const err = error as Error;
     res.status(500).json({ success: false, message: err.message });
