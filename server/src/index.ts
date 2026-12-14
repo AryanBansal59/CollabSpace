@@ -19,8 +19,12 @@ const app = express();
 const httpServer = createServer(app);
 
 // Middleware
+const allowedOrigins = (process.env.CLIENT_URL || 'http://localhost:5173')
+  .split(',')
+  .map((o) => o.trim());
+
 app.use(cors({
-  origin: process.env.CLIENT_URL || 'http://localhost:5173',
+  origin: allowedOrigins.length === 1 ? allowedOrigins[0] : allowedOrigins,
   credentials: true,
 }));
 app.use(express.json({ limit: '10mb' }));
@@ -72,6 +76,10 @@ httpServer.listen(PORT, () => {
   console.log(`🚀 REST API server running on http://localhost:${PORT}`);
 });
 
-// Start separate Yjs WebSocket sync server
-const WS_PORT = parseInt(process.env.WS_PORT || '4001', 10);
-setupYjsWebSocketServer(WS_PORT);
+// Attach Yjs WebSocket to the HTTP server (and optional WS_PORT in non-production)
+const wsPort = process.env.WS_PORT
+  ? parseInt(process.env.WS_PORT, 10)
+  : process.env.NODE_ENV !== 'production'
+    ? 4001
+    : undefined;
+setupYjsWebSocketServer(httpServer, wsPort !== PORT ? wsPort : undefined);

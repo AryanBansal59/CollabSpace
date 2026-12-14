@@ -1,5 +1,5 @@
 import { WebSocketServer, WebSocket } from 'ws';
-import { IncomingMessage } from 'http';
+import { IncomingMessage, Server as HttpServer } from 'http';
 import * as Y from 'yjs';
 import * as syncProtocol from 'y-protocols/sync';
 import * as awarenessProtocol from 'y-protocols/awareness';
@@ -155,14 +155,11 @@ function handleMessage(
   }
 }
 
-export function setupYjsWebSocketServer(port: number) {
-  const wss = new WebSocketServer({ port });
-
-  console.log(`🔌 Yjs WebSocket sync server running on ws://localhost:${port}`);
-
-  wss.on('connection', async (ws: WebSocket, req: IncomingMessage) => {
+export function setupYjsWebSocketServer(httpServer: HttpServer, wsPort?: number) {
+  const handleConnection = async (ws: WebSocket, req: IncomingMessage) => {
     // Extract document name from URL: /collab/<docId>?token=<jwt> or ?shareToken=<token>
-    const url = new URL(req.url || '/', `ws://localhost:${port}`);
+    const host = req.headers.host || 'localhost';
+    const url = new URL(req.url || '/', `http://${host}`);
     const pathParts = url.pathname.split('/').filter(Boolean);
     const docName = pathParts[pathParts.length - 1];
     const rawDocId = docName.startsWith('board-') ? docName.slice(6) : docName;
@@ -268,7 +265,29 @@ export function setupYjsWebSocketServer(port: number) {
     ws.on('error', (err) => {
       console.error(`WS error for doc ${docName}:`, err);
     });
+  };
+
+  // Attach to the main HTTP server (works on single-port hosts like Render / Railway)
+  const wss = new WebSocketServer({ noServer: true });
+  wss.on('connection', handleConnection);
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    if (req.url?.startsWith('/collab')) {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    } else {
+      socket.destroy();
+    }
   });
+  console.log('🔌 Yjs WebSocket attached to HTTP server (/collab)');
+
+  // Optional dedicated WS port for local dev (e.g. ws://localhost:4001)
+  if (wsPort) {
+    const devWss = new WebSocketServer({ port: wsPort });
+    devWss.on('connection', handleConnection);
+    console.log(`🔌 Yjs WebSocket sync server also listening on ws://localhost:${wsPort}`);
+  }
 
   return wss;
 }
